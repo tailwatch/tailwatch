@@ -69,16 +69,20 @@ const checkCronExecution = async (message, cron_running) => {
   }
 };
 
+// Returned by instantScanning when the scan-start text changed after it was shown.
+export const SCAN_CONSENT_CHANGED = 'consent_changed';
+
 export const instantScanning = async (setScanCompleted, setErrorMessages, fetchLogs, scanOptions = {}, setScanError = null) => {
   try {
     // Handle backward compatibility - if scanOptions is a boolean, treat it as dry_run
     const options = typeof scanOptions === 'boolean'
-      ? { dry_run: scanOptions, files_backup: true, database_backup: false, website_restore: false }
+      ? { dry_run: scanOptions, files_backup: true, database_backup: false, website_restore: false, consent_version: '' }
       : {
         dry_run: scanOptions.dry_run ?? false,
         files_backup: scanOptions.files_backup ?? true,
         database_backup: scanOptions.database_backup ?? false,
-        website_restore: scanOptions.website_restore ?? false
+        website_restore: scanOptions.website_restore ?? false,
+        consent_version: scanOptions.consent_version || ''
       };
 
     const formData = new FormData();
@@ -90,12 +94,19 @@ export const instantScanning = async (setScanCompleted, setErrorMessages, fetchL
       dry_run: options.dry_run,
       files_backup: options.files_backup,
       database_backup: options.database_backup,
-      website_restore: options.website_restore
+      website_restore: options.website_restore,
+      consent_ui: true,
+      consent_version: options.consent_version
     }));
 
     const response = await axios.post(tailwatch_ajax.ajax_url, formData, {
       headers: { "Content-Type": "multipart/form-data" },
     });
+
+    if (response.data?.data?.code === 409 && response.data?.data?.data?.error_code === SCAN_CONSENT_CHANGED) {
+      await alertService.warning(response.data?.data?.message || 'The scan details have changed. Please read them again before you start the scan.');
+      return SCAN_CONSENT_CHANGED;
+    }
 
     if (response.data?.data?.code === 409 && response.data?.data?.data?.blocked_by_process === true) {
       const message = response.data?.data?.message || 'A background process is currently running. Please wait for it to finish before changing this setting.';
@@ -152,6 +163,24 @@ export const instantScanning = async (setScanCompleted, setErrorMessages, fetchL
   } catch (error) {
     setErrorMessages((prevErrors) => [...prevErrors, "Error in start the Malware Scanner Process Network Error"]);
     return false;
+  }
+};
+
+// Returns the reply envelope ({ code, message, data: { cancelled, ... } }), or {} when there is none.
+export const cancelMalwareScan = async () => {
+  try {
+    const formData = new FormData();
+    formData.append("action", "tailwatch_global_ajax_handler");
+    formData.append("action_type", "tailwatch_cancel_malware_scan");
+    formData.append("nonce", tailwatch_ajax.nonce);
+
+    const response = await axios.post(tailwatch_ajax.ajax_url, formData, {
+      headers: { "Content-Type": "multipart/form-data" },
+    });
+    const result = response.data?.data;
+    return result && typeof result === 'object' ? result : {};
+  } catch (error) {
+    return {};
   }
 };
 
@@ -428,6 +457,23 @@ const determineNextAction = (scanState, isCompleted, message, extraParams = {}) 
   return { action: 'NONE' };
 };
 
+// Waits until the tab is visible again; resolves at once when it already is or the screen has closed.
+const waitWhileHidden = (isComponentActiveRef) => new Promise((resolve) => {
+  if (typeof document === 'undefined' || document.visibilityState !== 'hidden' || !isComponentActiveRef.current) {
+    resolve();
+    return;
+  }
+  const check = () => {
+    if (document.visibilityState === 'hidden' && isComponentActiveRef.current) return;
+    document.removeEventListener('visibilitychange', check);
+    clearInterval(timer);
+    resolve();
+  };
+  // The ref has no change event, so a closed screen is noticed by this slow check.
+  const timer = setInterval(check, 5000);
+  document.addEventListener('visibilitychange', check);
+});
+
 // ============================================================================
 // MAIN fetchLogs FUNCTION
 // ============================================================================
@@ -448,14 +494,20 @@ export const fetchLogs = async (
   setScanError = null,
   setIsCanceled = null,
   setCancelMessage = null,
+  setScanControls = null,
   maxRetries = 6,
   attempt = 1
 ) => {
   const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
+  const setCanCancel = (canCancel) => {
+    if (setScanControls) setScanControls({ canCancel });
+  };
+
   const handleScanFailure = (errorType, errorDetails, shouldRetry = false) => {
     console.error(`[Scan Error - Attempt ${attempt}/${maxRetries}]`, errorType, errorDetails);
 
+    setCanCancel(false);
     setIsScanInProgress(false);
     setIsLogsVisible(false);
     setMalwareStarted(false);
@@ -510,7 +562,7 @@ export const fetchLogs = async (
           setProgress, setIsScanInProgress, setIsLogsVisible,
           setErrorMessages, setTrigerScannedDetails, setMalwareStarted,
           isLastLogIndex, setIsLastLogIndex, setScanError,
-          setIsCanceled, setCancelMessage,
+          setIsCanceled, setCancelMessage, setScanControls,
           maxRetries, attempt + 1
         );
       } else {
@@ -542,12 +594,13 @@ export const fetchLogs = async (
       setLogs
     };
     updateScanProgress(data, setters);
+    setCanCancel(extra_params?.can_cancel === true);
 
     // 7. Check if cron healing is needed
     if (function_completed && completion_timestamp && current_timestamp) {
       const timeDifference = current_timestamp - completion_timestamp;
 
-      if (timeDifference >= 12) {
+      if (timeDifference >= (Number(extra_params?.heal_after) || 12)) {
         await CronHealer();
       }
     }
@@ -557,6 +610,7 @@ export const fetchLogs = async (
 
     switch (nextAction.action) {
       case 'COMPLETE':
+        setCanCancel(false);
         setIsCompleted(true);
         setTrigerScannedDetails((prevKey) => prevKey + 1);
         setMalwareStarted(false);
@@ -567,6 +621,7 @@ export const fetchLogs = async (
         // Tear down the in-progress UI, stop polling, and surface the cancel reason
         // inline via the LogsScreen cancel banner (NOT the modal — the cancel reason
         // belongs on the main screen, similar to the File Monitoring cancel UX).
+        setCanCancel(false);
         setIsCompleted(true);
         setIsScanInProgress(false);
         setMalwareStarted(false);
@@ -584,13 +639,17 @@ export const fetchLogs = async (
 
       case 'CONTINUE':
         if (isComponentActiveRef.current) {
-          await delay(4000);
+          await delay(Math.min(300, Math.max(4, Number(extra_params?.poll_after) || 4)) * 1000);
+          if (extra_params?.pause_hidden === true) {
+            await waitWhileHidden(isComponentActiveRef);
+            if (!isComponentActiveRef.current) break;
+          }
           fetchLogs(
             setLogs, setIsCompleted, false, isComponentActiveRef,
             setProgress, setIsScanInProgress, setIsLogsVisible,
             setErrorMessages, setTrigerScannedDetails, setMalwareStarted,
             data.last_log_index, setIsLastLogIndex, setScanError,
-            setIsCanceled, setCancelMessage,
+            setIsCanceled, setCancelMessage, setScanControls,
             maxRetries, 1 // Reset attempt counter for ongoing scans
           );
         }
@@ -624,7 +683,7 @@ export const fetchLogs = async (
         setProgress, setIsScanInProgress, setIsLogsVisible,
         setErrorMessages, setTrigerScannedDetails, setMalwareStarted,
         isLastLogIndex, setIsLastLogIndex, setScanError,
-        setIsCanceled, setCancelMessage,
+        setIsCanceled, setCancelMessage, setScanControls,
         maxRetries, attempt + 1
       );
     } else {

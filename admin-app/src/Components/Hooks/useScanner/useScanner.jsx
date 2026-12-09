@@ -1,9 +1,10 @@
 import { useState, useEffect, useRef, useCallback } from "react";
-import { instantScanning, fetchLogs, verifyScannerStatus } from "../../../Pages/Scanner/ScannerServices/ScannerServices.jsx";
+import { instantScanning, fetchLogs, verifyScannerStatus, cancelMalwareScan, SCAN_CONSENT_CHANGED } from "../../../Pages/Scanner/ScannerServices/ScannerServices.jsx";
 import { UseScannerFeature } from "../Features/UseFeatures.jsx";
 import { toast } from 'react-toastify';
 import { useDispatch } from "react-redux";
 import { setMalwareStarted } from "../../Redux/ScanSlice.jsx";
+import { alertService } from "../../AlertService/AlertService";
 
 export const useScanner = () => {
     const { enableScanner, refreshScannerStatus } = UseScannerFeature();
@@ -34,6 +35,8 @@ export const useScanner = () => {
     const [scanError, setScanError] = useState(null);
     const [isCanceled, setIsCanceled] = useState(false);
     const [cancelMessage, setCancelMessage] = useState("");
+    const [scanControls, setScanControls] = useState({ canCancel: false });
+    const [isCancellingScan, setIsCancellingScan] = useState(false);
 
     const dispatch = useDispatch();
     const isComponentActive = useRef(true);
@@ -118,7 +121,8 @@ export const useScanner = () => {
                     setIsLastLogIndex,
                     setScanError,
                     setIsCanceled,
-                    setCancelMessage
+                    setCancelMessage,
+                    setScanControls
                 );
             }, 4000);
 
@@ -164,7 +168,7 @@ export const useScanner = () => {
         setScannedData(data);
     }, []);
 
-    const handleInstantScan = async (dryRun) => {
+    const handleInstantScan = async (dryRun, onConsentChanged = null) => {
         setIsStarting(true);
         setScanCompleted(false);
         setScanError(null); // Clear any previous errors
@@ -192,11 +196,17 @@ export const useScanner = () => {
                     setIsLastLogIndex,
                     setScanError,
                     setIsCanceled,
-                    setCancelMessage
+                    setCancelMessage,
+                    setScanControls
                 ),
                 dryRun,
                 setScanError
             );
+
+            if (scanSuccessful === SCAN_CONSENT_CHANGED) {
+                if (onConsentChanged) onConsentChanged();
+                return;
+            }
 
             if (!scanSuccessful) {
                 return;
@@ -211,6 +221,30 @@ export const useScanner = () => {
         } catch (error) {
         } finally {
             setIsStarting(false);
+        }
+    };
+
+    const handleCancelScan = async (copy = {}, confirmText = "Cancel scan") => {
+        const confirmed = await alertService.confirm(
+            copy?.body || "The scan stops. Nothing has been changed on your site yet.",
+            copy?.title || "Cancel this scan?",
+            confirmText,
+            "Keep scanning"
+        );
+        if (!confirmed) return;
+
+        setIsCancellingScan(true);
+        try {
+            const result = await cancelMalwareScan();
+            if (result?.data?.cancelled === true) {
+                setScanControls({ canCancel: false });
+                setIsCanceled(true);
+                setCancelMessage(result.message || "The scan was cancelled.");
+            } else {
+                await alertService.warning(result?.message || "The scan could not be cancelled.");
+            }
+        } finally {
+            setIsCancellingScan(false);
         }
     };
 
@@ -275,6 +309,8 @@ export const useScanner = () => {
         scanError,
         isCanceled,
         cancelMessage,
+        scanControls,
+        isCancellingScan,
 
         // Refs
         loadingBarRef,
@@ -290,6 +326,7 @@ export const useScanner = () => {
         // Functions
         handleScannedData,
         handleInstantScan,
+        handleCancelScan,
         checkVerifyMalwareStatus,
         checkScannerStatus,
         resetAllStates

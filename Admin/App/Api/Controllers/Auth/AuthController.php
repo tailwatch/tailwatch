@@ -16,7 +16,9 @@
 namespace Tailwatch\Admin\App\Api\Controllers\Auth;
 
 use Tailwatch\Admin\App\Api\Logging\Log;
+use Tailwatch\Admin\App\Api\Rest\Connect\RemoteActionAllowlist;
 use Tailwatch\Admin\App\Api\Services\Auth\JwtService;
+use Tailwatch\Admin\App\Api\Services\Auth\RequestHeaders;
 use Tailwatch\Admin\App\Api\Services\IpService;
 
 if ( ! defined( 'ABSPATH' ) ) {
@@ -63,27 +65,7 @@ class AuthController {
 			// Headers instead of POST body so a form-based CSRF cannot reach
 			// this endpoint — custom / Authorization headers can't be set by
 			// an HTML form across origins.
-			$auth_header = '';
-			if ( isset( $_SERVER['HTTP_AUTHORIZATION'] ) ) {
-				$auth_header = sanitize_text_field( wp_unslash( $_SERVER['HTTP_AUTHORIZATION'] ) );
-			} elseif ( isset( $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ) ) {
-				$auth_header = sanitize_text_field( wp_unslash( $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ) );
-			}
-
-			// Fallback for hosts (CGI/FastCGI, plain-permalink Apache, or nginx without
-			// the fastcgi_param) that strip the standard Authorization header before PHP
-			// receives it. The dashboard mirrors the identical "Basic <base64>" value
-			// under a custom X-Tailwatch-Authorization header, which those servers do pass
-			// through. Consulted only when the standard header is absent, so compliant
-			// hosts are unaffected. A custom header, like Authorization, cannot be set by a
-			// cross-origin HTML form, so the CSRF property noted above is preserved.
-			if ( '' === $auth_header ) {
-				if ( isset( $_SERVER['HTTP_X_TAILWATCH_AUTHORIZATION'] ) ) {
-					$auth_header = sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_TAILWATCH_AUTHORIZATION'] ) );
-				} elseif ( isset( $_SERVER['REDIRECT_HTTP_X_TAILWATCH_AUTHORIZATION'] ) ) {
-					$auth_header = sanitize_text_field( wp_unslash( $_SERVER['REDIRECT_HTTP_X_TAILWATCH_AUTHORIZATION'] ) );
-				}
-			}
+			$auth_header = RequestHeaders::authorization();
 
 			if ( '' === $auth_header || 0 !== strpos( $auth_header, 'Basic ' ) ) {
 				return array(
@@ -171,9 +153,14 @@ class AuthController {
 				);
 			}
 
+			// The credentials grant the management plane. A caller may ask for less, never for more.
+			$purpose = RemoteActionAllowlist::PURPOSE_RELAY === RequestHeaders::token_purpose()
+				? RemoteActionAllowlist::PURPOSE_RELAY
+				: RemoteActionAllowlist::PURPOSE_MANAGE;
+
 			// Generate JWT tokens.
 			$jwt_config = new JwtService();
-			$tokens     = $jwt_config->generate_jwt( 'service_account_' . $client_id, $ip );
+			$tokens     = $jwt_config->generate_jwt( 'service_account_' . $client_id, $ip, $purpose );
 
 			if ( empty( $tokens ) ) {
 				return array(
@@ -244,12 +231,7 @@ class AuthController {
 			// A custom header is used here rather than Authorization: Bearer
 			// because the JWT access token also uses Authorization: Bearer
 			// on /dispatch; reusing it would conflate the two tokens.
-			$refresh_token = '';
-			if ( isset( $_SERVER['HTTP_X_TAILWATCH_REFRESH_TOKEN'] ) ) {
-				$refresh_token = sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_TAILWATCH_REFRESH_TOKEN'] ) );
-			} elseif ( isset( $_SERVER['REDIRECT_HTTP_X_TAILWATCH_REFRESH_TOKEN'] ) ) {
-				$refresh_token = sanitize_text_field( wp_unslash( $_SERVER['REDIRECT_HTTP_X_TAILWATCH_REFRESH_TOKEN'] ) );
-			}
+			$refresh_token = RequestHeaders::refresh_token();
 
 			if ( empty( $refresh_token ) ) {
 				Log::warning(

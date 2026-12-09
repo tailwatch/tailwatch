@@ -1173,7 +1173,7 @@ class BackupController extends BaseController {
 	}
 
 	/**
-	 * Say in the backup's own log how much room it has.
+	 * Warn in the backup's own log when it may not fit, or when that cannot be checked.
 	 *
 	 * @param array $disk The verdict.
 	 * @return void
@@ -1206,10 +1206,7 @@ class BackupController extends BaseController {
 				),
 				'WARNING'
 			);
-			return;
 		}
-
-		$this->update_logs_records( 'Free disk space: ' . size_format( (int) $disk['free'], 1 ) );
 	}
 
 	/**
@@ -1844,10 +1841,11 @@ class BackupController extends BaseController {
 	 * @param string $destination    Zip file to (over)write for this part.
 	 * @param int    $zip_size_limit Per-part byte limit (default 50MB).
 	 * @param int    $deadline       Unix timestamp to stop filling at (0 = no limit).
+	 * @param bool   $mask_secrets   Mask the secret values of the site root's wp-config files.
 	 * @return array|false
 	 */
-	private function tailwatch_pack_part_from_manifest( $manifest_file, $offset, $folder_path, $path_prefix, $destination, $zip_size_limit = 52428800, $deadline = 0 ) {
-		return BackupManifest::tailwatch_pack_part_from_manifest( $manifest_file, $offset, $folder_path, $path_prefix, $destination, $zip_size_limit, $deadline );
+	private function tailwatch_pack_part_from_manifest( $manifest_file, $offset, $folder_path, $path_prefix, $destination, $zip_size_limit = 52428800, $deadline = 0, $mask_secrets = false ) {
+		return BackupManifest::tailwatch_pack_part_from_manifest( $manifest_file, $offset, $folder_path, $path_prefix, $destination, $zip_size_limit, $deadline, $mask_secrets );
 	}
 
 	/**
@@ -2500,6 +2498,7 @@ class BackupController extends BaseController {
 					$part_resume
 				);
 			} else {
+				// Only scan runs come here, and their archives leave the site for the scan service.
 				$result = $this->tailwatch_pack_part_from_manifest(
 					$manifest_path,
 					$cursor_offset,
@@ -2507,7 +2506,8 @@ class BackupController extends BaseController {
 					$in_zip_prefix,
 					$zip_file_path,
 					$zip_size_limit,
-					$pack_deadline
+					$pack_deadline,
+					true
 				);
 			}
 			if ( false === $result && ! $this->tailwatch_run_is_current() ) {

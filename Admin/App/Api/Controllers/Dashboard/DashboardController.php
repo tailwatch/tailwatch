@@ -8,6 +8,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 use Tailwatch\Admin\App\Api\Controllers\Features\VerifyingFeaturesController;
 use Tailwatch\Admin\App\Api\Controllers\Logs\MonitoringLogController;
 use Tailwatch\Admin\App\Api\Controllers\Logs\LogActivityController;
+use Tailwatch\Admin\App\Api\Controllers\Logs\NetworkLogsController;
 use Tailwatch\Admin\App\Api\Controllers\Backup\BackupMaintainController;
 use Tailwatch\Admin\App\Api\Controllers\Email\EmailLogController;
 use Tailwatch\Admin\App\Api\Controllers\IntegrityWatch\IntegrityWatchController;
@@ -32,6 +33,7 @@ class DashboardController {
 			$logs_activity        = new LogActivityController();
 			$monitoring_logs      = new MonitoringLogController();
 			$email_logs           = new EmailLogController();
+			$network_logs         = new NetworkLogsController();
 
 			$logs_data = array();
 
@@ -82,6 +84,23 @@ class DashboardController {
 			} else {
 				$logs_data[] = array(
 					'feature_name' => 'Error Logs',
+					'message'      => __( 'Feature is not enabled', 'tailwatch' ),
+				);
+			}
+
+			// Network Logs.
+			$network_status = $network_logs->tailwatch_network_logs_is_enabled();
+			if ( ! empty( $network_status['feature_enable'] ) && true === $network_status['feature_enable'] ) {
+				$key         = 'default_feature_logs';
+				$option      = 'default_network_logs';
+				$total_count = $verifying_controller->tailwatch_counts_logs_activity( $option, $key );
+				$logs_data[] = array(
+					'feature_name' => 'Network Logs',
+					'total_count'  => $total_count,
+				);
+			} else {
+				$logs_data[] = array(
+					'feature_name' => 'Network Logs',
 					'message'      => __( 'Feature is not enabled', 'tailwatch' ),
 				);
 			}

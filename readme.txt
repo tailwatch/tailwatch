@@ -2,9 +2,9 @@
 Contributors: wptailwatch
 Tags: security, backup, monitoring, login-security, audit-log
 Requires at least: 6.3
-Tested up to: 7.1
+Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.0.4
+Stable tag: 1.0.5
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -287,6 +287,16 @@ No JavaScript library is loaded from a remote CDN at runtime; the bundle is serv
 
 == Changelog ==
 
+= 1.0.5 =
+* Security: Connect API sign-in tokens are accepted only when they carry an expiry and were issued by this site, and a token keeps its limited purpose when it is refreshed.
+* Security: a service that only returns results to your site, such as the Tailwatch Pro malware scan, signs in with a token that cannot run any action on the site.
+* Security: when Tailwatch Pro sends your files for a malware scan, the passwords, keys and salts in wp-config.php are masked first.
+* Improved: with Tailwatch Pro, a running malware scan can be cancelled, the scan terms are shown before a scan starts, and the scan screen checks less often while its browser tab is hidden.
+* Improved: the daily clean-up of expired sign-in tokens works in batches, so it stays light on busy sites.
+* Improved: the backup log no longer shows the server's free disk space when there is plenty; it still warns when space is tight or cannot be read.
+* Fix: the dashboard's log count now includes Network Logs.
+* Tested up to WordPress 7.2.
+
 = 1.0.4 =
 * New: Restore - put a backup back onto this site and follow each step on its own screen. Visitors see a maintenance page while it runs, a backup from another site is moved to this site's address and, on a single site, to its database table prefix, and the backup and the site are checked (every part present and readable, table names, write access, free space, and that every file has its place on this site) before anything is replaced. Only plain table statements are imported, the site keeps its own Tailwatch connection, and sign-in data carried across is removed when the restore finishes. Tables that a plugin links to each other or to WordPress's own tables (foreign keys) keep those links, and so do such tables when they are not in the backup. If a restore cannot finish, the site's own files are put back. Linked folders and folders the site cannot read are left where they are, and the restore log names them and any must-use plugin that had to be switched off for the site to start. Restoring is off until you switch it on. Before it starts, the confirmation lists what will happen. After a restore that brings in a database, the site's file-access rules are written again, and the restore screen says what has to be set up again, such as an email password this site cannot read or a connection that was dropped; until that password is entered again, SMTP mail goes out through WordPress's own mail instead of failing.
 * New: Manual migration - move a site between two installs by exporting a backup on one and importing it on the other, for sites that cannot reach each other. It shows "In Progress" from the start and ticks each part as it arrives, uploads go through WordPress's upload handler, an interrupted upload continues where it stopped, and the restore that applies it starts on its own, with its screen following it. If the backup cannot be applied, the migration log says why.
@@ -380,6 +390,9 @@ No JavaScript library is loaded from a remote CDN at runtime; the bundle is serv
 
 
 == Upgrade Notice ==
+
+= 1.0.5 =
+Hardens Connect API sign-in tokens and masks wp-config.php secrets before a malware scan sends your files. Recommended update.
 
 = 1.0.4 =
 Adds Restore and manual Migration, and hardens backups and the Connect API. The country whitelist is now part of Tailwatch Pro. Recommended update.
