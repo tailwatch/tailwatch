@@ -48,6 +48,12 @@ class BackupManifest {
 	const PROGRESS_EVERY = 500;
 
 	/**
+	 * Largest wp-config file masked, far above any real one. Tokenizing a larger file could end
+	 * the tick on a low-memory host, so it is packed as it is.
+	 */
+	const CONFIG_MASK_MAX_BYTES = 262144;
+
+	/**
 	 * Tier-1 engine: walk a folder ONCE and stream an ordered manifest of the files to
 	 * back up, so no later stage re-walks the tree (a full re-walk per part would be
 	 * O(N^2)). Two newline-delimited sidecars are written atomically:
@@ -349,9 +355,11 @@ class BackupManifest {
 	 *                               part is closed short at a file boundary, so parts can
 	 *                               outnumber the manifest's plan — callers must therefore
 	 *                               decide completion from 'eof', never from a part count.
+	 * @param bool   $mask_secrets   Pack the site root's wp-config files with their secret
+	 *                               values masked (a scan run: these leave the site).
 	 * @return array|false { next_offset, added, part_size, eof, closed } or false on open failure.
 	 */
-	public static function tailwatch_pack_part_from_manifest( $manifest_file, $offset, $folder_path, $path_prefix, $destination, $zip_size_limit = 52428800, $deadline = 0 ) {
+	public static function tailwatch_pack_part_from_manifest( $manifest_file, $offset, $folder_path, $path_prefix, $destination, $zip_size_limit = 52428800, $deadline = 0, $mask_secrets = false ) {
 		if ( ! file_exists( $manifest_file ) ) {
 			return false;
 		}
@@ -436,10 +444,35 @@ class BackupManifest {
 
 			$abs      = $folder_root . '/' . $rel;
 			$readable = is_file( $abs ) && is_readable( $abs );
+
+			// The site's database password and keys stay on the site: the copy that is
+			// packed has them masked, at the same length so the part's size check holds.
+			$masked = null;
+			if ( $readable && $mask_secrets && '' === $prefix && self::tailwatch_is_root_config( $rel ) && (int) filesize( $abs ) <= self::CONFIG_MASK_MAX_BYTES ) {
+				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_get_contents_file_get_contents -- One small root file read to pack a masked copy.
+				$content = file_get_contents( $abs );
+				if ( false !== $content ) {
+					$masked = self::tailwatch_mask_config_secrets( $content );
+					if ( ! $use_ziparchive ) {
+						// PclZip packs files, so the masked copy goes next to the part under the same name.
+						wp_mkdir_p( $destination . '.masked' );
+						$copy = $destination . '.masked/' . basename( $rel );
+						// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_file_put_contents -- Writes the masked copy PclZip packs from.
+						if ( false !== file_put_contents( $copy, $masked ) ) {
+							$abs = $copy;
+						}
+					}
+				}
+			}
+
 			// ZipArchive turns down a path it cannot open (on Windows, one longer than 260
 			// characters). Counting it as added would leave the closed part short and fail
 			// verification; it is a skipped file like an unreadable one.
-			$archived = $readable && ( ! $use_ziparchive || $zip->addFile( $abs, $prefix . $rel ) );
+			if ( null !== $masked && $use_ziparchive ) {
+				$archived = $readable && $zip->addFromString( $prefix . $rel, $masked );
+			} else {
+				$archived = $readable && ( ! $use_ziparchive || $zip->addFile( $abs, $prefix . $rel ) );
+			}
 			if ( $archived ) {
 				if ( ! $use_ziparchive ) {
 					// Group by (source dir, in-zip dir) so PclZip's REMOVE_PATH/ADD_PATH
@@ -470,6 +503,13 @@ class BackupManifest {
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose -- stream close.
 		fclose( $handle );
 		$closed = $use_ziparchive ? $zip->close() : self::tailwatch_pclzip_write_part( $destination, $pcl_groups );
+		if ( is_dir( $destination . '.masked' ) ) {
+			foreach ( (array) glob( $destination . '.masked/*' ) as $copy ) {
+				wp_delete_file( $copy );
+			}
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_rmdir -- Removes the emptied folder of masked copies.
+			rmdir( $destination . '.masked' );
+		}
 
 		return array(
 			'next_offset'    => (int) $next_offset,
@@ -480,6 +520,124 @@ class BackupManifest {
 			'eof'            => $eof,
 			'closed'         => (bool) $closed,
 		);
+	}
+
+	/**
+	 * Whether a path names wp-config.php or a wp-config.php.* copy in the site root, in any
+	 * letter case. No cleanup writes these names back to the site; a masked copy under another
+	 * name could replace a live file.
+	 *
+	 * @param string $rel Path relative to the site root.
+	 * @return bool
+	 */
+	private static function tailwatch_is_root_config( $rel ) {
+		return false === strpos( $rel, '/' ) && 1 === preg_match( '/^wp-config\.php(\..*)?$/i', $rel );
+	}
+
+	/**
+	 * Whether a constant holds a secret: a database setting, or named like a password, key,
+	 * salt, token or credential.
+	 *
+	 * @param string $name Constant name.
+	 * @return bool
+	 */
+	private static function tailwatch_is_secret_constant( $name ) {
+		$name = strtoupper( $name );
+
+		return in_array( $name, array( 'DB_NAME', 'DB_USER', 'DB_PASSWORD', 'DB_HOST' ), true )
+			|| 1 === preg_match( '/PASSWORD|PASSWD|PASSPHRASE|APIKEY|SECRET|SALT|TOKEN|PRIVATE|CREDENTIAL|(^|_)(PASS|PWD|KEY|AUTH)($|_)/', $name );
+	}
+
+	/**
+	 * A wp-config file with the values of its secret constants masked.
+	 *
+	 * Read with PHP's tokenizer, so only plain string values of real define() calls and text in
+	 * comments change, each at its length: no content can make this erase code. A value that is
+	 * anything else, such as a function call, stays for the scanner. A file that cannot be read
+	 * comes back as it is, because one sent unmasked is still scanned and one left out is not.
+	 *
+	 * @param string $php File content.
+	 * @return string
+	 */
+	public static function tailwatch_mask_config_secrets( $php ) {
+		$php = (string) $php;
+		if ( ! function_exists( 'token_get_all' ) ) {
+			return $php;
+		}
+		try {
+			$tokens = token_get_all( $php );
+		} catch ( \Throwable $e ) {
+			return $php;
+		}
+
+		$ids   = array();
+		$texts = array();
+		foreach ( $tokens as $token ) {
+			$ids[]   = is_array( $token ) ? $token[0] : $token;
+			$texts[] = is_array( $token ) ? $token[1] : $token;
+		}
+		$next = static function ( $at ) use ( $ids ) {
+			do {
+				++$at;
+			} while ( isset( $ids[ $at ] ) && in_array( $ids[ $at ], array( T_WHITESPACE, T_COMMENT, T_DOC_COMMENT ), true ) );
+			return $at;
+		};
+
+		foreach ( $ids as $at => $id ) {
+			if ( T_COMMENT === $id || T_DOC_COMMENT === $id ) {
+				$texts[ $at ] = self::tailwatch_mask_config_comment( $texts[ $at ] );
+				continue;
+			}
+			if ( T_INLINE_HTML === $id || 'define' !== strtolower( ltrim( $texts[ $at ], '\\' ) ) ) {
+				continue;
+			}
+			$open  = $next( $at );
+			$name  = $next( $open );
+			$comma = $next( $name );
+			if ( '(' !== ( $ids[ $open ] ?? '' ) || T_CONSTANT_ENCAPSED_STRING !== ( $ids[ $name ] ?? 0 ) || ',' !== ( $ids[ $comma ] ?? '' )
+				|| ! self::tailwatch_is_secret_constant( trim( $texts[ $name ], '\'"' ) ) ) {
+				continue;
+			}
+			$strings = array();
+			for ( $i = $next( $comma ); isset( $ids[ $i ] ) && ')' !== $ids[ $i ]; $i = $next( $i ) ) {
+				if ( T_CONSTANT_ENCAPSED_STRING === $ids[ $i ] || T_ENCAPSED_AND_WHITESPACE === $ids[ $i ] ) {
+					$strings[] = $i;
+				} elseif ( '.' !== $ids[ $i ] && T_START_HEREDOC !== $ids[ $i ] && T_END_HEREDOC !== $ids[ $i ] ) {
+					$strings = array();
+					break;
+				}
+			}
+			foreach ( $strings as $i ) {
+				if ( T_ENCAPSED_AND_WHITESPACE === $ids[ $i ] ) {
+					$texts[ $i ] = (string) preg_replace( '/[^\r\n]/', '*', $texts[ $i ] );
+				} else {
+					$start       = strcspn( $texts[ $i ], '\'"' ) + 1;
+					$texts[ $i ] = substr( $texts[ $i ], 0, $start ) . str_repeat( '*', strlen( $texts[ $i ] ) - $start - 1 ) . substr( $texts[ $i ], -1 );
+				}
+			}
+		}
+
+		$masked = implode( '', $texts );
+		return strlen( $masked ) === strlen( $php ) ? $masked : $php;
+	}
+
+	/**
+	 * A comment with the values of commented-out secret defines masked. Comment text is not
+	 * code, so a plain pattern over one comment cannot hide any.
+	 *
+	 * @param string $comment Comment text.
+	 * @return string
+	 */
+	private static function tailwatch_mask_config_comment( $comment ) {
+		$masked = preg_replace_callback(
+			'/(\bdefine\s*\(\s*[\'"]([A-Za-z0-9_]+)[\'"]\s*,\s*)(\'[^\']*\'|"[^"]*")/i',
+			static function ( $m ) {
+				return self::tailwatch_is_secret_constant( $m[2] ) ? $m[1] . $m[3][0] . str_repeat( '*', strlen( $m[3] ) - 2 ) . $m[3][0] : $m[0];
+			},
+			$comment
+		);
+
+		return null === $masked ? $comment : $masked;
 	}
 
 	/**

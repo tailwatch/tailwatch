@@ -30,6 +30,11 @@ use Tailwatch\Admin\App\Api\Services\Login\PasswordlessAccountGuard;
 class VerificationKeysController {
 
 	/**
+	 * Token rows the daily sweep reads per query.
+	 */
+	const CLEANUP_BATCH = 500;
+
+	/**
 	 * Generate the pairing credentials the mobile app and cloud dashboard use to
 	 * authenticate against the Connect REST API.
 	 *
@@ -117,7 +122,7 @@ class VerificationKeysController {
 	/**
 	 * Delete expired JWT token tracking rows from the options table.
 	 *
-	 * Scans all `tailwatch_token_jti_*` options and removes any whose `expires`
+	 * Walks the `tailwatch_token_jti_*` options in batches and removes any whose `expires`
 	 * timestamp is in the past, then clears orphaned revocation flags. Called on a
 	 * daily schedule so these tracking rows never accumulate indefinitely.
 	 *
@@ -127,19 +132,14 @@ class VerificationKeysController {
 		global $wpdb;
 
 		// Pass 1 — delete JTI tracking rows whose tokens have expired.
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Core options table; JWT-token cleanup.
-		$jti_options = $wpdb->get_results( $wpdb->prepare(
-			'SELECT option_name FROM %i WHERE option_name LIKE %s',
-			$wpdb->options,
-			$wpdb->esc_like( 'tailwatch_token_jti_' ) . '%'
-		) );
-
 		$deleted = 0;
-		foreach ( $jti_options as $option ) {
-			$data = get_option( $option->option_name );
-			if ( is_array( $data ) && isset( $data['expires'] ) && $data['expires'] < time() ) {
-				delete_option( $option->option_name );
-				++$deleted;
+		foreach ( $this->token_rows( 'tailwatch_token_jti_' ) as $batch ) {
+			foreach ( $batch as $option ) {
+				$data = maybe_unserialize( $option->option_value );
+				if ( is_array( $data ) && isset( $data['expires'] ) && $data['expires'] < time() ) {
+					delete_option( $option->option_name );
+					++$deleted;
+				}
 			}
 		}
 
@@ -149,38 +149,62 @@ class VerificationKeysController {
 		// 7 days, and the JTI row was cleaned in pass 1 or earlier), so the
 		// JWT itself would fail signature/expiry verification regardless.
 		// Removing these prevents option-table bloat over time.
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Core options table; revocation-flag cleanup.
-		$revoked_options = $wpdb->get_results( $wpdb->prepare(
-			'SELECT option_name FROM %i WHERE option_name LIKE %s',
-			$wpdb->options,
-			$wpdb->esc_like( 'tailwatch_token_revoked_' ) . '%'
-		) );
+		foreach ( $this->token_rows( 'tailwatch_token_revoked_' ) as $batch ) {
+			$tracking = array();
+			foreach ( $batch as $option ) {
+				$jti = substr( $option->option_name, strlen( 'tailwatch_token_revoked_' ) );
 
-		foreach ( $revoked_options as $option ) {
-			$jti = substr( $option->option_name, strlen( 'tailwatch_token_revoked_' ) );
+				// Skip malformed entries — don't auto-delete; leave for inspection.
+				if ( ! JwtService::is_valid_jti_format( $jti ) ) {
+					continue;
+				}
 
-			// Skip malformed entries — don't auto-delete; leave for inspection.
-			if ( ! JwtService::is_valid_jti_format( $jti ) ) {
-				continue;
+				// generate_jwt() writes ONE tracking row per pair, under the base id —
+				// there is no tailwatch_token_jti_<hex32>_refresh. Looking one up verbatim
+				// would always miss, sweeping a consumed refresh token's revocation flag
+				// while the token itself still has days of its 7-day life left and making
+				// it replayable at token/refresh. Ask about the base id, which is the row
+				// that actually tracks the pair's expiry.
+				$tracking[ $option->option_name ] = 'tailwatch_token_jti_' . preg_replace( '/_refresh$/', '', $jti );
 			}
 
-			// generate_jwt() writes ONE tracking row per pair, under the base id —
-			// there is no tailwatch_token_jti_<hex32>_refresh. Looking one up verbatim
-			// would always miss, sweeping a consumed refresh token's revocation flag
-			// while the token itself still has days of its 7-day life left and making
-			// it replayable at token/refresh. Ask about the base id, which is the row
-			// that actually tracks the pair's expiry.
-			//
-			// $jti is validated by is_valid_jti_format() above — only /^[a-f0-9]{32}(_refresh)?$/
-			// can reach here, so the option name is always tailwatch_token_jti_<hex32>. No arbitrary reads.
-			$base_jti     = preg_replace( '/_refresh$/', '', $jti );
-			$matching_jti = 'tailwatch_token_jti_' . $base_jti;
-			if ( false === get_option( $matching_jti, false ) ) {
-				delete_option( $option->option_name );
-				++$deleted;
+			$tracked = array();
+			if ( ! empty( $tracking ) ) {
+				$names = array_values( array_unique( $tracking ) );
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare -- One %s per name, bound below; core options table.
+				$tracked = array_flip( (array) $wpdb->get_col( $wpdb->prepare( 'SELECT option_name FROM %i WHERE option_name IN (' . implode( ', ', array_fill( 0, count( $names ), '%s' ) ) . ')', array_merge( array( $wpdb->options ), $names ) ) ) );
+			}
+
+			foreach ( $tracking as $flag => $row ) {
+				if ( ! isset( $tracked[ $row ] ) ) {
+					delete_option( $flag );
+					++$deleted;
+				}
 			}
 		}
 
 		return $deleted;
+	}
+
+	/**
+	 * Token rows of one kind, CLEANUP_BATCH at a time, walked by option id so a sweep that
+	 * deletes as it goes never skips or re-reads a row.
+	 *
+	 * @param string $prefix Option name prefix.
+	 * @return \Generator<int, object[]> Batches of { option_id, option_name, option_value }.
+	 */
+	private function token_rows( $prefix ) {
+		global $wpdb;
+
+		$after = 0;
+		do {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Core options table; JWT-token cleanup.
+			$rows = (array) $wpdb->get_results( $wpdb->prepare( 'SELECT option_id, option_name, option_value FROM %i WHERE option_name LIKE %s AND option_id > %d ORDER BY option_id LIMIT %d', $wpdb->options, $wpdb->esc_like( $prefix ) . '%', $after, static::CLEANUP_BATCH ) );
+			if ( empty( $rows ) ) {
+				return;
+			}
+			$after = (int) end( $rows )->option_id;
+			yield $rows;
+		} while ( count( $rows ) === static::CLEANUP_BATCH );
 	}
 }

@@ -9,8 +9,9 @@ if ( ! defined( 'ABSPATH' ) ) {
  * Per-purpose action gate for the machine plane (the /dispatch REST route).
  *
  * Every JWT carries a `purpose` claim: 'manage' (mobile app / connected
- * dashboard, the default) or 'provision' (minted only by the provisioning
- * bootstrap for dashboard-driven onboarding). This gate runs inside the
+ * dashboard, the default), 'provision' (minted only by the provisioning
+ * bootstrap for dashboard-driven onboarding) or 'relay' (asked for at login by
+ * a server that only delivers results back to this site). This gate runs inside the
  * /dispatch permission_callback, BEFORE the shared ActionDispatcher, and
  * governs ONLY the machine plane - the wp-admin AJAX plane (nonce +
  * manage_options) is untouched.
@@ -22,12 +23,13 @@ if ( ! defined( 'ABSPATH' ) ) {
  *   exposes EXCEPT the denied set below, so the mobile app and connected
  *   dashboard keep full management functionality, including premium actions
  *   resolved through the tailwatch_handle_premium_ajax_routes filter.
- * - any other purpose: nothing (fail closed).
+ * - purpose 'relay', and any other purpose: nothing (fail closed).
  */
 class RemoteActionAllowlist {
 
 	const PURPOSE_MANAGE    = 'manage';
 	const PURPOSE_PROVISION = 'provision';
+	const PURPOSE_RELAY     = 'relay';
 
 	/**
 	 * Never machine-reachable, on ANY purpose (browser / App-Password planes only):

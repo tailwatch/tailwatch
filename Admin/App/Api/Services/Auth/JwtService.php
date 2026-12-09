@@ -18,6 +18,7 @@ namespace Tailwatch\Admin\App\Api\Services\Auth;
 use Tailwatch\Vendor\Firebase\JWT\JWT;
 use Tailwatch\Vendor\Firebase\JWT\Key;
 use Tailwatch\Admin\App\Api\Controllers\Verification\VerifyStatusController;
+use Tailwatch\Admin\App\Api\Rest\Connect\RemoteActionAllowlist;
 use Tailwatch\Admin\App\Api\Services\IpService;
 use Tailwatch\Admin\App\Api\Services\Crypto\AppSecretService;
 
@@ -69,6 +70,17 @@ class JwtService {
 	}
 
 	/**
+	 * The purpose a token carries. Anything unrecognised collapses to the default plane.
+	 *
+	 * @param mixed $purpose Requested or decoded purpose.
+	 * @return string
+	 */
+	private static function known_purpose( $purpose ) {
+		$narrower = array( RemoteActionAllowlist::PURPOSE_PROVISION, RemoteActionAllowlist::PURPOSE_RELAY );
+		return in_array( $purpose, $narrower, true ) ? $purpose : RemoteActionAllowlist::PURPOSE_MANAGE;
+	}
+
+	/**
 	 * Issue a fresh access/refresh token pair bound to the device
 	 * fingerprint (user-agent + ip hash).
 	 *
@@ -76,7 +88,8 @@ class JwtService {
 	 * @param string $ip        Client IP resolved by IpService at mint time.
 	 * @param string $purpose   Purpose claim governing the /dispatch action gate
 	 *                          (RemoteActionAllowlist): 'manage' (default, full
-	 *                          management plane) or 'provision' (onboarding subset).
+	 *                          management plane), 'provision' (onboarding subset)
+	 *                          or 'relay' (nothing on /dispatch).
 	 * @return array{access_token:string,access_token_expiration:int,refresh_token:string,refresh_token_expiration:int,client_id:string}|array{}
 	 */
 	public function generate_jwt( $client_id, $ip, $purpose = 'manage' ) {
@@ -85,8 +98,7 @@ class JwtService {
 			return array();
 		}
 
-		// Fail-closed purpose: anything unrecognised collapses to the default plane.
-		$purpose = ( 'provision' === $purpose ) ? 'provision' : 'manage';
+		$purpose = self::known_purpose( $purpose );
 
 		$jti                = bin2hex( random_bytes( 16 ) );
 		$access_expiration  = time() + $this->access_token_expiration;
@@ -190,6 +202,11 @@ class JwtService {
 			if ( get_option( 'tailwatch_token_revoked_' . $jti ) ) {
 				return false;
 			}
+			// JWT::decode() checks exp only when the claim is present, and the signing key is
+			// shared, so a token must also carry an expiry and be one this site issued.
+			if ( ! isset( $decoded->exp ) || ! self::was_issued( $jti ) ) {
+				return false;
+			}
 
 			if ( $check_device ) {
 				// Resolve IP via the same canonical helper used when the token was
@@ -264,7 +281,7 @@ class JwtService {
 				);
 			}
 
-			if ( get_option( 'tailwatch_token_revoked_' . $jti ) ) {
+			if ( get_option( 'tailwatch_token_revoked_' . $jti ) || ! self::was_issued( $jti ) ) {
 				return array(
 					'data'    => array(),
 					'message' => __( 'Refresh token revoked', 'tailwatch' ),
@@ -293,9 +310,8 @@ class JwtService {
 				);
 			}
 
-			// Purpose survives rotation; a missing or unrecognised purpose collapses to
-			// the default management plane (matches generate_jwt's fail-closed rule).
-			$purpose = ( isset( $decoded->purpose ) && 'provision' === $decoded->purpose ) ? 'provision' : 'manage';
+			// Purpose survives rotation.
+			$purpose = self::known_purpose( $decoded->purpose ?? '' );
 
 			if ( ! $this->claim_refresh_token( $jti ) ) {
 				return array(
@@ -415,5 +431,18 @@ class JwtService {
 	 */
 	public static function is_valid_jti_format( $jti ) {
 		return is_string( $jti ) && '' !== $jti && (bool) preg_match( '/^[a-f0-9]{32}(_refresh)?$/', $jti );
+	}
+
+	/**
+	 * Whether this site issued the token pair a token id belongs to.
+	 *
+	 * generate_jwt() and refresh_jwt() write one tracking row per pair, under the id without
+	 * the _refresh suffix; the daily sweep removes it once the pair has expired.
+	 *
+	 * @param string $jti Token id, already checked by is_valid_jti_format().
+	 * @return bool
+	 */
+	private static function was_issued( $jti ) {
+		return false !== get_option( 'tailwatch_token_jti_' . preg_replace( '/_refresh$/', '', $jti ), false );
 	}
 }

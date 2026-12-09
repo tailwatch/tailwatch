@@ -13,13 +13,13 @@
  * Author:      WP Tailwatch
  * Author URI:  https://wptailwatch.com/?utm_source=wp-plugins&utm_medium=wp-dash&utm_campaign=free&utm_content=author_uri
  * Description: WordPress security with backups, monitoring, SSL tracking, and file integrity checks, managed from a mobile app with real-time push alerts.
- * Version:     1.0.4
+ * Version:     1.0.5
  * License:     GPLv2 or later
  * License URI: https://www.gnu.org/licenses/gpl-2.0.html
  * Text Domain: tailwatch
  * Domain Path: /languages
  * Requires at least: 6.3
- * Tested up to:      7.1
+ * Tested up to:      7.2
  * Requires PHP: 7.4
  */
 

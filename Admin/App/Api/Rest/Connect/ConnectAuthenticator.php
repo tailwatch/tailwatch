@@ -30,6 +30,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 }
 
 use Tailwatch\Admin\App\Api\Services\Auth\JwtService;
+use Tailwatch\Admin\App\Api\Services\Auth\RequestHeaders;
 use Tailwatch\Admin\App\Api\Services\Login\PasswordlessAccountGuard;
 use WP_Error;
 use WP_REST_Request;
@@ -187,15 +188,7 @@ class ConnectAuthenticator {
 			return false;
 		}
 
-		// Reverse-proxy environments may surface the header under the REDIRECT_
-		// prefix; check both, mirroring the Bearer-token lookup.
-		$header = '';
-		if ( isset( $_SERVER['HTTP_X_TAILWATCH_AUTH_KEY'] ) ) {
-			$header = sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_TAILWATCH_AUTH_KEY'] ) );
-		} elseif ( isset( $_SERVER['REDIRECT_HTTP_X_TAILWATCH_AUTH_KEY'] ) ) {
-			$header = sanitize_text_field( wp_unslash( $_SERVER['REDIRECT_HTTP_X_TAILWATCH_AUTH_KEY'] ) );
-		}
-
+		$header = RequestHeaders::auth_key();
 		if ( '' === $header ) {
 			return false;
 		}
@@ -214,33 +207,9 @@ class ConnectAuthenticator {
 	 * @return string The token, or an empty string when none is present.
 	 */
 	private static function get_bearer_token( WP_REST_Request $request ) {
-		$auth = (string) $request->get_header( 'authorization' );
-
-		if ( '' === $auth ) {
-			if ( isset( $_SERVER['HTTP_AUTHORIZATION'] ) ) {
-				$auth = sanitize_text_field( wp_unslash( $_SERVER['HTTP_AUTHORIZATION'] ) );
-			} elseif ( isset( $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ) ) {
-				$auth = sanitize_text_field( wp_unslash( $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ) );
-			}
-		}
-
-		// Fallback for hosts that strip the standard Authorization header before it
-		// reaches PHP (CGI/FastCGI, plain-permalink Apache, or nginx without the
-		// fastcgi_param). The dashboard mirrors the identical "Bearer <jwt>" value under
-		// a custom X-Tailwatch-Authorization header, which those servers do forward.
-		// Consulted only when Authorization is absent; the two-factor gate is unchanged
-		// (this Bearer JWT AND the separate X-Tailwatch-Auth-Key are both still required).
-		if ( '' === $auth ) {
-			$fallback = (string) $request->get_header( 'x-tailwatch-authorization' );
-			if ( '' === $fallback ) {
-				if ( isset( $_SERVER['HTTP_X_TAILWATCH_AUTHORIZATION'] ) ) {
-					$fallback = sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_TAILWATCH_AUTHORIZATION'] ) );
-				} elseif ( isset( $_SERVER['REDIRECT_HTTP_X_TAILWATCH_AUTHORIZATION'] ) ) {
-					$fallback = sanitize_text_field( wp_unslash( $_SERVER['REDIRECT_HTTP_X_TAILWATCH_AUTHORIZATION'] ) );
-				}
-			}
-			$auth = $fallback;
-		}
+		// The two-factor gate is unchanged: this Bearer JWT AND the separate
+		// X-Tailwatch-Auth-Key are both still required.
+		$auth = RequestHeaders::authorization( $request );
 
 		if ( '' === $auth || 0 !== stripos( $auth, 'Bearer ' ) ) {
 			return '';
